@@ -31,6 +31,9 @@ Auth model (verified live against a parent account, 2026-07):
 
 The 1Password broker manages credentials and rotating tokens. A mode-600
 working copy preserves login and token refresh while the broker is unavailable.
+Neither file ever holds the password: it lives in the macOS Keychain, and on a
+machine without one it is used in memory only, ``link --public`` signing in again
+from a phone once the session expires.
 
 Feature availability is not universal: each school enables modules per account.
 The login response lists them, so the CLI can say "the NOTES module is disabled
@@ -155,21 +158,50 @@ def _legacy_config() -> dict:
         return {}
 
 
-def save_config(config: dict) -> None:
-    """Keep a protected working copy and synchronize rotating credentials through the broker."""
+def _without_password(config: dict) -> dict:
+    """The session material of a config: everything but the password."""
+    return {k: v for k, v in config.items() if k != "password"}
+
+
+def _write_working_copy(config: dict) -> None:
+    """Write the mode-600 working copy, which never holds the password."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_FILE.touch(mode=0o600, exist_ok=True)
     CONFIG_FILE.chmod(0o600)
-    CONFIG_FILE.write_text(json.dumps(config, indent=2, ensure_ascii=False))
+    CONFIG_FILE.write_text(json.dumps(_without_password(config), indent=2, ensure_ascii=False))
     CONFIG_FILE.chmod(0o600)
+
+
+def _broker_payload(config: dict) -> dict:
+    """What goes to the vault: the password only on a machine with a Keychain.
+
+    Without one (Linux, a cloud VM) the broker's local cache and pending queue
+    are the only copies, so the password stays in memory and is never handed over.
+    """
+    return config if keychain_available() else _without_password(config)
+
+
+def save_config(config: dict) -> None:
+    """Keep a protected working copy and synchronize rotating credentials through the broker."""
+    _write_working_copy(config)
     pending = CONFIG_FILE.with_suffix(".auth-pending")
-    if _auth_broker("save", config) is None:
+    if _auth_broker("save", _broker_payload(config)) is None:
         pending.touch(mode=0o600)
     else:
         pending.unlink(missing_ok=True)
 
 
-# --- Password storage (macOS Keychain, with a mode-600 file fallback) --------
+def _scrub_working_copy() -> None:
+    """Strip a plaintext password from an older working copy, into the Keychain where there is one."""
+    legacy = _legacy_config()
+    if "password" not in legacy:
+        return
+    if legacy["password"]:
+        store_password(legacy.get("identifiant", ""), legacy["password"])
+    _write_working_copy(legacy)
+
+
+# --- Password storage (macOS Keychain; nowhere on disk without one) ----------
 
 KEYCHAIN_SERVICE = "ecoledirecte-cli"
 
@@ -182,8 +214,8 @@ def keychain_available() -> bool:
 def store_password(identifiant: str, password: str) -> bool:
     """Save the password in the macOS Keychain. Return False if unavailable.
 
-    A False return tells the caller to fall back to the mode-600 config file
-    (e.g. on Linux). ``-U`` updates the item in place when it already exists.
+    A False return means the password is not kept at all: the session runs until
+    its token expires, then `link` signs in again. ``-U`` updates the item in place.
     """
     if not keychain_available():
         return False
@@ -317,7 +349,7 @@ class EDClient:
         try:
             return call()
         except EDError as exc:
-            if exc.code in STALE_TOKEN_CODES and get_password(self.cfg):
+            if exc.code in STALE_TOKEN_CODES:
                 logger.debug("token expired, re-authenticating")
                 self._reauth()
                 return call()
@@ -331,7 +363,7 @@ class EDClient:
         """
         password = get_password(self.cfg)
         if not password:
-            raise EDError("The EcoleDirecte session expired and no password is stored. " + RELINK_MESSAGE)
+            raise EDError("The EcoleDirecte session expired and no password is stored on this machine. " + RELINK_MESSAGE)
         fresh = authenticate(self.cfg["identifiant"], password, self.cfg.get("fa"))
         self.token = fresh["token"]
         self.twofa_token = fresh["twofaToken"]
@@ -437,7 +469,9 @@ def _gtk(session: requests.Session) -> str:
 RELINK_MESSAGE = (
     "Not connected to EcoleDirecte. In Claude, call the `link` tool (ask \"connect my EcoleDirecte\"): "
     "a page opens in your browser to sign in and answer the security question. "
-    "In a terminal: `ecoledirecte login`."
+    "In a terminal: `ecoledirecte login`. "
+    "On a machine without a browser (a cloud session): `ecoledirecte link --public` prints an HTTPS link "
+    "to open on your phone and returns once you have signed in there."
 )
 
 
@@ -564,12 +598,13 @@ def require_login() -> dict:
     cfg = load_config()
     if not cfg.get("token") or not cfg.get("accounts"):
         raise EDError(RELINK_MESSAGE)
-    # Migrate a legacy plaintext password into the Keychain, then strip it from
-    # the file — so upgrading the tool secures an old session automatically.
+    # A password that came with the config moves into the Keychain where there is one;
+    # without a Keychain it stays in memory for this run's re-login only.
     if cfg.get("password") and store_password(cfg.get("identifiant", ""), cfg["password"]):
         cfg.pop("password")
         save_config(cfg)
         logger.debug("migrated plaintext password to Keychain")
+    _scrub_working_copy()
     return cfg
 
 
@@ -983,14 +1018,15 @@ def login(identifiant: str | None, no_store_password: bool) -> None:
 
     result = authenticate(identifiant, password, cfg.get("fa"))
 
-    # An explicit opt-out also removes the legacy local password copy.
-    result.pop("password", None)
-    where = "not stored"
     if no_store_password:
+        # An explicit opt-out also removes the Keychain copy and keeps it out of the vault.
+        result.pop("password", None)
         delete_password(identifiant)
-    if not no_store_password:
-        result["password"] = password
-        where = "password queued for 1Password with protected offline persistence"
+        where = "password not stored"
+    elif store_password(identifiant, password):
+        where = "password in the macOS Keychain"
+    else:
+        where = "password not stored, no keychain here: when the session expires, run `ecoledirecte link --public`"
     CONFIG_FILE.with_suffix(".signed-out").unlink(missing_ok=True)
     save_config(result)
 
@@ -1075,19 +1111,30 @@ def logout() -> None:
 
 LINK_STATE = CONFIG_DIR / "link.json"
 LINK_TIMEOUT = 300
-LINK_PAGE = """<!doctype html><meta charset=utf-8><title>Connect EcoleDirecte</title>
-<style>body{font:16px system-ui;max-width:28rem;margin:3rem auto;padding:0 1rem}input,button{font:inherit;margin:.3rem 0;width:100%;padding:.5rem;box-sizing:border-box}
-.err{color:#b00020}</style>
+LINK_PUBLIC_TIMEOUT = 600
+# Seconds the page stays up after the last step, so it can show "Connected" or the error.
+LINK_GRACE = 3
+# Exit codes of `link --public` beyond click's 1 (failure) and 2 (usage).
+EXIT_LINK_TIMEOUT = 4
+EXIT_LINK_CANCELLED = 130
+LINK_PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Connect EcoleDirecte</title>
+<style>body{font:16px/1.4 system-ui,sans-serif;max-width:28rem;margin:2rem auto;padding:0 1rem}
+input,button{font:inherit;font-size:16px;margin:.35rem 0;width:100%;padding:.75rem;box-sizing:border-box;border-radius:.4rem}
+input{border:1px solid #999}button{border:0;background:#1a5fb4;color:#fff}.err{color:#b00020}</style>
 <h1>Connect EcoleDirecte</h1><p id=s>Starting…</p>
-<form id=f hidden><p>Sign in with your EcoleDirecte username and password. They stay on this computer.</p>
-<input id=u placeholder=Identifiant autocomplete=username required><input id=p type=password placeholder="Mot de passe" autocomplete=current-password required>
+<form id=f hidden><p>Sign in with your EcoleDirecte username and password. They go only to the ecoledirecte command
+that served this page, never to the chat.</p>
+<input id=u placeholder=Identifiant autocomplete=username autocapitalize=none autocorrect=off spellcheck=false required>
+<input id=p type=password placeholder="Mot de passe" autocomplete=current-password required>
 <button>Sign in</button></form>
 <div id=q hidden><p id=qt></p><div id=qc></div></div>
 <script>
 const $=id=>document.getElementById(id),post=(path,body)=>fetch(path,{method:'POST',body:JSON.stringify(body)});
 $('f').onsubmit=e=>{e.preventDefault();post('credentials',{identifiant:$('u').value,password:$('p').value});$('f').hidden=true;$('p').value='';$('s').textContent='Signing in…'};
 let shown=null;
-async function tick(){const r=await (await fetch('state')).json();$('s').className=r.error?'err':'';
+async function tick(){let r;try{r=await (await fetch('state')).json()}catch(e){$('s').textContent='This link is closed.';return}
+ $('s').className=r.error?'err':'';
  if(r.step==='credentials'){shown=null;$('s').textContent=r.error||'';if($('f').hidden){$('u').value=r.identifiant||'';$('f').hidden=false}}
  else if(r.step==='question'&&shown!==r.question){shown=r.question;$('s').textContent='EcoleDirecte asks a security question:';$('qt').textContent=r.question;$('qc').replaceChildren(
    ...r.propositions.map((p,i)=>{const b=document.createElement('button');b.textContent=p;b.onclick=()=>{post('answer',{index:i});$('q').hidden=true;$('s').textContent='Checking…'};return b}));$('q').hidden=false}
@@ -1099,26 +1146,43 @@ tick();
 
 
 def _save_login(result: dict) -> dict:
-    """Persist a successful login, password included for silent re-login; the primary account."""
+    """Persist a successful login and return the primary account.
+
+    The password goes to the Keychain for silent re-login where there is one;
+    `save_config` keeps it out of the file, and out of the vault without a Keychain.
+    """
+    if result.get("password"):
+        store_password(result.get("identifiant", ""), result["password"])
     CONFIG_FILE.with_suffix(".signed-out").unlink(missing_ok=True)
     save_config(result)
     return primary_account(result)
 
 
+class LinkTimeout(EDError):
+    """Nobody finished signing in on the page before its deadline."""
+
+    exit_code = EXIT_LINK_TIMEOUT
+
+
 class LinkFlow:
     """The sign-in a link page drives: credentials, then the security question if asked.
 
-    Page handlers call `submit_*` from server threads; `run` blocks the helper's main thread.
+    Page handlers call `submit_*` from server threads; `run` blocks the caller's main thread.
     """
 
     def __init__(self, identifiant: str, fa: list | None, timeout: float = LINK_TIMEOUT):
         import queue
 
         self.fa = fa
+        self.timeout = timeout
         self.deadline = time.monotonic() + timeout
         self.state: dict = {"step": "credentials", "identifiant": identifiant, "error": None}
         self.credentials: queue.Queue = queue.Queue()
         self.answers: queue.Queue = queue.Queue()
+
+    def restart_clock(self) -> None:
+        """Count the timeout from now, once the page is reachable."""
+        self.deadline = time.monotonic() + self.timeout
 
     def submit_credentials(self, identifiant: str, password: str) -> None:
         self.state = {"step": "working"}
@@ -1134,7 +1198,7 @@ class LinkFlow:
         try:
             return q.get(timeout=max(0.0, self.deadline - time.monotonic()))
         except queue.Empty:
-            raise EDError("The connection page timed out; call `link` again.") from None
+            raise LinkTimeout("The connection page timed out; call `link` again.") from None
 
     def _choose(self, question: str, propositions: list[str]) -> int:
         self.state = {"step": "question", "question": question, "propositions": propositions}
@@ -1143,30 +1207,34 @@ class LinkFlow:
             raise EDError("That answer is not one of the choices.")
         return index
 
-    def run(self, login=authenticate) -> None:
-        """Sign in until it works or the page times out."""
+    def run(self, login=None) -> dict:
+        """Sign in until it works or the page times out; the primary account."""
+        login = login or authenticate
         while True:
             identifiant, password = self._wait(self.credentials)
             try:
                 acc = _save_login(login(identifiant, password, self.fa, choose=self._choose))
+            except LinkTimeout:
+                raise
             except EDError as exc:
                 # Wrong password, rejected answer or a server hiccup: the page asks again.
                 self.state = {"step": "credentials", "identifiant": identifiant, "error": exc.message}
                 continue
             self.state = {"step": "done", "name": f"{acc.get('prenom', '')} {acc.get('nom', '')}".strip()}
-            return
+            return acc
 
 
-def _link_helper() -> None:
-    """Serve the sign-in page on 127.0.0.1 and log in from what it receives."""
+def serve_link_page(flow: LinkFlow):
+    """Serve `flow`'s page on 127.0.0.1 under a random path; the server and that path.
+
+    Only `/<token>/`, its `state` and its two POST endpoints answer; any other path is a 404,
+    so whoever reaches the port (another local process, or the tunnel's public hostname)
+    needs the token to read or drive the page.
+    """
     import secrets
     import threading
-    import webbrowser
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    cfg = load_config()
-    flow = LinkFlow(os.environ.get("ECOLEDIRECTE_IDENTIFIANT") or cfg.get("identifiant", ""), cfg.get("fa"))
-    # A random path keeps other local pages and processes from reading or driving the page.
     token = secrets.token_urlsafe(16)
 
     class Page(BaseHTTPRequestHandler):
@@ -1175,6 +1243,7 @@ def _link_helper() -> None:
             self.send_response(200)
             self.send_header("Content-Type", kind)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(data)
 
@@ -1187,14 +1256,18 @@ def _link_helper() -> None:
                 self.send_error(404)
 
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-            if self.path == f"/{token}/credentials":
-                flow.submit_credentials(str(body.get("identifiant", "")), str(body.get("password", "")))
-            elif self.path == f"/{token}/answer":
-                flow.submit_answer(int(body.get("index", -1)))
-            else:
+            if self.path not in (f"/{token}/credentials", f"/{token}/answer"):
                 self.send_error(404)
                 return
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except ValueError:
+                self.send_error(400)
+                return
+            if self.path.endswith("/credentials"):
+                flow.submit_credentials(str(body.get("identifiant", "")), str(body.get("password", "")))
+            else:
+                flow.submit_answer(int(body.get("index", -1)))
             self._send("{}", "application/json")
 
         def log_message(self, *args):
@@ -1202,7 +1275,17 @@ def _link_helper() -> None:
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_port}/{token}/"
+    return server, f"/{token}/"
+
+
+def _link_helper(timeout: float) -> None:
+    """Serve the sign-in page on 127.0.0.1, open it in the browser and log in from what it receives."""
+    import webbrowser
+
+    cfg = load_config()
+    flow = LinkFlow(os.environ.get("ECOLEDIRECTE_IDENTIFIANT") or cfg.get("identifiant", ""), cfg.get("fa"), timeout)
+    server, path = serve_link_page(flow)
+    url = f"http://127.0.0.1:{server.server_port}{path}"
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     LINK_STATE.touch(mode=0o600, exist_ok=True)
     LINK_STATE.write_text(json.dumps({"url": url, "pid": os.getpid()}))
@@ -1212,28 +1295,277 @@ def _link_helper() -> None:
     except Exception as exc:  # noqa: BLE001 — shown on the page; the helper has no other reader
         flow.state = {"step": "failed", "error": getattr(exc, "message", None) or str(exc) or type(exc).__name__}
     # Let the page poll the final state before the server goes away.
-    time.sleep(5)
+    time.sleep(LINK_GRACE)
     server.shutdown()
     LINK_STATE.unlink(missing_ok=True)
 
 
-@cli.command(epilog="\b\nExamples:\n  ecoledirecte link")
+# --- Public link: a Cloudflare quick tunnel to the local page ----------------
+
+CACHE_DIR = Path.home() / ".cache" / "ecoledirecte-cli"
+# Pinned release and its GitHub-published SHA-256 per asset; macOS ships a tarball.
+CLOUDFLARED_VERSION = "2026.12.0"
+CLOUDFLARED_ASSETS = {
+    ("linux", "amd64"): ("cloudflared-linux-amd64", "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef"),
+    ("linux", "arm64"): ("cloudflared-linux-arm64", "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373"),
+    ("darwin", "amd64"): ("cloudflared-darwin-amd64.tgz", "09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7"),
+    ("darwin", "arm64"): ("cloudflared-darwin-arm64.tgz", "898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60"),
+}
+TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+TUNNEL_READY = "Registered tunnel connection"
+TUNNEL_START_TIMEOUT = 60
+# A new hostname takes up to a minute to resolve, and trycloudflare.com caches NXDOMAIN for 60 s,
+# so the probe starts late and polls slowly rather than pinning a negative answer early.
+TUNNEL_DNS_TIMEOUT = 120
+TUNNEL_DNS_FIRST_PROBE = 10
+TUNNEL_DNS_INTERVAL = 5
+
+
+def cloudflared_asset(system: str, machine: str) -> tuple[str, str]:
+    """The release asset name and SHA-256 for an OS (`sys.platform`) and CPU (`platform.machine()`)."""
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine.lower())
+    key = ("darwin" if system == "darwin" else "linux" if system.startswith("linux") else system, arch)
+    if key not in CLOUDFLARED_ASSETS:
+        raise click.ClickException(
+            f"No cloudflared build for {system}/{machine}; install cloudflared on PATH and run `link --public` again."
+        )
+    return CLOUDFLARED_ASSETS[key]
+
+
+def _cloudflared_from_release(blob: bytes, asset: str) -> bytes:
+    """The executable inside a downloaded asset: the file itself, or `cloudflared` in a tarball."""
+    if not asset.endswith(".tgz"):
+        return blob
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+        member = tar.extractfile("cloudflared")
+        if member is None:
+            raise click.ClickException(f"{asset} holds no cloudflared executable.")
+        return member.read()
+
+
+def download_cloudflared(dest: Path, fetch=None) -> None:
+    """Download the pinned cloudflared for this platform to `dest`, checking its SHA-256."""
+    import hashlib
+    import platform
+    import urllib.request
+
+    asset, digest = cloudflared_asset(sys.platform, platform.machine())
+    url = f"https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/{asset}"
+    logger.info("downloading %s", url)
+    if fetch is None:
+        def fetch(u: str) -> bytes:
+            with urllib.request.urlopen(u, timeout=300) as r:  # noqa: S310 — fixed https URL
+                return r.read()
+    blob = fetch(url)
+    if hashlib.sha256(blob).hexdigest() != digest:
+        raise click.ClickException(f"{asset} from {url} does not match its pinned SHA-256; nothing was installed.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_suffix(".partial")
+    partial.write_bytes(_cloudflared_from_release(blob, asset))
+    partial.chmod(0o755)
+    partial.replace(dest)
+
+
+def cloudflared_binary() -> str:
+    """A runnable cloudflared: the one on PATH, else the pinned release cached under ~/.cache."""
+    import shutil
+
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    cached = CACHE_DIR / f"cloudflared-{CLOUDFLARED_VERSION}"
+    if not cached.exists():
+        download_cloudflared(cached)
+    try:
+        subprocess.run([str(cached), "--version"], check=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        cached.unlink(missing_ok=True)
+        raise click.ClickException(f"The downloaded cloudflared does not run ({exc}); run `link --public` again.") from None
+    return str(cached)
+
+
+class QuickTunnel:
+    """A Cloudflare quick tunnel: a temporary https://*.trycloudflare.com URL onto a local port.
+
+    No Cloudflare account is involved; the hostname is random and dies with the process.
+    """
+
+    def __init__(self, port: int, binary: str | None = None):
+        self.port = port
+        self.binary = binary
+        self.proc: subprocess.Popen | None = None
+        self.url: str | None = None
+        self.log: list[str] = []
+
+    def start(self, timeout: float = TUNNEL_START_TIMEOUT) -> str:
+        """Start cloudflared and return the public URL once a connection is registered."""
+        import threading
+
+        ready = threading.Event()
+        self.proc = subprocess.Popen(
+            [self.binary or cloudflared_binary(), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.port}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+
+        def drain(stream) -> None:
+            # cloudflared logs to stderr for its whole life; reading it all keeps the pipe from filling.
+            for line in stream:
+                logger.debug("cloudflared: %s", line.rstrip())
+                self.log = [*self.log[-19:], line.rstrip()]
+                if self.url is None and (m := TUNNEL_URL_RE.search(line)):
+                    self.url = m.group(0)
+                if self.url and TUNNEL_READY in line:
+                    ready.set()
+            ready.set()
+
+        threading.Thread(target=drain, args=(self.proc.stderr,), daemon=True).start()
+        if not ready.wait(timeout) or self.proc.poll() is not None or not self.url:
+            tail = " | ".join(self.log[-3:]) or "no output"
+            self.close()
+            raise click.ClickException(f"The public tunnel did not come up ({tail}); run `link --public` again.")
+        return self.url
+
+    def close(self) -> None:
+        """Stop cloudflared, which takes the public URL down."""
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def wait_reachable(url: str, timeout: float = TUNNEL_DNS_TIMEOUT) -> bool:
+    """Poll `url` until it answers 200, since a fresh trycloudflare hostname takes up to a minute to resolve."""
+    import urllib.request
+
+    deadline = time.monotonic() + timeout
+    time.sleep(TUNNEL_DNS_FIRST_PROBE)
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:  # noqa: S310 — the tunnel's own https URL
+                if r.status == 200:
+                    return True
+        except OSError as exc:
+            logger.debug("tunnel not reachable yet: %s", exc)
+        time.sleep(TUNNEL_DNS_INTERVAL)
+    return False
+
+
+def _emit(as_json: bool, record: dict, text: str) -> None:
+    """One line on stdout: `record` as JSON, or `text`."""
+    click.echo(json.dumps(record, ensure_ascii=False) if as_json else text)
+
+
+def _link_public(timeout: float, as_json: bool) -> None:
+    """Serve the page through a quick tunnel, block until sign-in, timeout or Ctrl-C, then tear it all down."""
+    import signal
+
+    cfg = load_config()
+    flow = LinkFlow(os.environ.get("ECOLEDIRECTE_IDENTIFIANT") or cfg.get("identifiant", ""), cfg.get("fa"), timeout)
+    server, path = serve_link_page(flow)
+    tunnel = QuickTunnel(server.server_port)
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    # Ctrl-C, an agent stopping a background command (SIGTERM, or SIGINT that a background
+    # shell job would otherwise ignore) and a closed terminal all unwind so the tunnel closes.
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    previous = {sig: signal.signal(sig, stop) for sig in signals}
+    try:
+        url = tunnel.start() + path
+        if not wait_reachable(url):
+            logger.warning("%s does not answer from here yet; it usually does within a minute", url)
+        flow.restart_clock()
+        expires = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=timeout)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _emit(
+            as_json,
+            {"status": "waiting", "url": url, "expires_at": expires},
+            f"Open this link on your phone to sign in to EcoleDirecte (valid until {expires}):\t{url}",
+        )
+        try:
+            acc = flow.run()
+        except (LinkTimeout, KeyboardInterrupt):
+            raise
+        except Exception as exc:  # noqa: BLE001 — reported on the page and as the exit status
+            message = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+            flow.state = {"step": "failed", "error": message}
+            time.sleep(LINK_GRACE)
+            if as_json:
+                _emit(True, {"status": "failed", "error": message}, "")
+                raise click.exceptions.Exit(1) from None
+            raise click.ClickException(f"Sign-in failed: {message}") from None
+        time.sleep(LINK_GRACE)
+        name = f"{acc.get('prenom', '')} {acc.get('nom', '')}".strip()
+        _emit(
+            as_json,
+            {"status": "connected", "name": name, "etablissement": acc.get("nomEtablissement")},
+            f"Connected as {name}. The link is closed; EcoleDirecte commands work now.",
+        )
+    except LinkTimeout:
+        message = f"Nobody signed in within {timeout:g}s; the link is closed. Run `ecoledirecte link --public` again."
+        if as_json:
+            _emit(True, {"status": "timeout", "error": message}, "")
+            raise click.exceptions.Exit(EXIT_LINK_TIMEOUT) from None
+        raise LinkTimeout(message) from None
+    except KeyboardInterrupt:
+        if as_json:
+            _emit(True, {"status": "cancelled", "error": "Cancelled; the link is closed."}, "")
+        else:
+            click.echo("Cancelled; the link is closed.", err=True)
+        raise click.exceptions.Exit(EXIT_LINK_CANCELLED) from None
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        tunnel.close()
+        server.shutdown()
+
+
+@cli.command(
+    epilog="\b\nExamples:\n  ecoledirecte link\n  ecoledirecte link --public\n  ecoledirecte link --public --timeout 300 --json"
+)
+@click.option(
+    "--public",
+    is_flag=True,
+    help="Reach the page from another device (a phone) through a temporary HTTPS tunnel; blocks until done.",
+)
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    help=f"Seconds the page waits for the sign-in (default {LINK_TIMEOUT}, {LINK_PUBLIC_TIMEOUT} with --public).",
+)
+@click.option("--json", "as_json", is_flag=True, help="With --public: one JSON line for the link, one for the outcome.")
 @click.option("--helper", is_flag=True, hidden=True, help="Run the page and login in this process.")
-def link(helper: bool) -> None:
+def link(public: bool, timeout: float | None, as_json: bool, helper: bool) -> None:
     """Connect your EcoleDirecte account from a page in the browser; no terminal needed.
 
     Opens a local page where you sign in and, the first time, answer EcoleDirecte's
     security question. Returns at once: check the result with `whoami`. The page
     stays up for 5 minutes. The password is typed on the page, never passed to
     this command.
+
+    With --public (a machine without a browser, such as a cloud session) the page is
+    served through a Cloudflare quick tunnel: the command prints an
+    https://*.trycloudflare.com link, waits until someone signs in there, then closes
+    the tunnel and exits 0 (connected), 1 (failed), 4 (timed out) or 130 (cancelled).
+    cloudflared comes from PATH, or is downloaded once to ~/.cache/ecoledirecte-cli.
     """
+    if public:
+        _link_public(timeout or LINK_PUBLIC_TIMEOUT, as_json)
+        return
     if helper:
-        _link_helper()
+        _link_helper(timeout or LINK_TIMEOUT)
         return
     LINK_STATE.unlink(missing_ok=True)
     # Detached so the page outlives this command, which an MCP client waits on.
     subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "link", "--helper"],
+        [sys.executable, str(Path(__file__).resolve()), "link", "--helper", "--timeout", str(timeout or LINK_TIMEOUT)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
     for _ in range(100):
@@ -1777,7 +2109,7 @@ def auth_sync():
     if CONFIG_FILE.with_suffix(".signed-out").exists():
         raise click.ClickException("This host is signed out. Connect the account before synchronizing.")
     local_pending = CONFIG_FILE.with_suffix(".auth-pending")
-    metadata = _auth_broker("save", _legacy_config()) if local_pending.exists() else _auth_broker("sync")
+    metadata = _auth_broker("save", _broker_payload(_legacy_config())) if local_pending.exists() else _auth_broker("sync")
     if metadata and local_pending.exists():
         local_pending.unlink()
     if not metadata or not metadata.get("configured"):
@@ -1786,7 +2118,7 @@ def auth_sync():
             password = fetch_password(config.get("identifiant", ""))
             if password:
                 config["password"] = password
-        metadata = _auth_broker("save", config) if config else metadata
+        metadata = _auth_broker("save", _broker_payload(config)) if config else metadata
     click.echo(json.dumps(metadata or {"connector": "ecoledirecte", "source": "unavailable", "pending": False}))
     if not metadata or not metadata.get("configured") or metadata.get("pending"): raise click.exceptions.Exit(3)
 

@@ -49,11 +49,13 @@ symlink onto the PEP 723 script; `uv` resolves the pinned deps on first run).
 
 First login is **interactive** (the 2FA question can't be answered
 non-interactively): in a real terminal, run `login`; without one (Claude
-Desktop, an agent), run `link`:
+Desktop, an agent), run `link`; on a machine with no browser (a Claude Code
+cloud session, a server), run `link --public`:
 
 ```bash
-ecoledirecte login   # prompts in the terminal
-ecoledirecte link    # opens a local page in the browser and returns at once
+ecoledirecte login            # prompts in the terminal
+ecoledirecte link             # opens a local page in the browser and returns at once
+ecoledirecte link --public    # prints an HTTPS link for the user's phone, blocks until done
 ```
 
 `link` serves a page on 127.0.0.1 under a random path for 5 minutes. The user
@@ -61,30 +63,75 @@ types the identifiant and password there (never in the chat or a command line)
 and clicks the answer to the security question; the session is then saved as
 `login` saves it. Check the result with `whoami`.
 
-It prompts for the identifiant (username) and password — the password is typed
-at a hidden prompt, or read from `$ECOLEDIRECTE_PASSWORD` for automation — then,
-on a new device, prints the security question and its numbered choices. The user
-picks the number. On success the session is written to
+`login` prompts for the identifiant (username) and password — the password is
+typed at a hidden prompt, or read from `$ECOLEDIRECTE_PASSWORD` for automation —
+then, on a new device, prints the security question and its numbered choices.
+The user picks the number. On success the session is written to
 `~/.config/ecoledirecte-cli/config.json` (mode 600): identifiant, the
 trusted-device tokens (`cn`/`cv`, so 2FA is not asked again), and the session
 token.
 
+### Reconnecting from a cloud session (`link --public`)
+
+The same page, reached through a Cloudflare quick tunnel (no account, a random
+`*.trycloudflare.com` hostname that dies with the command). The server stays
+bound to 127.0.0.1 and answers only under the random token path (anything else
+is a 404). `cloudflared` comes from `$PATH`, else a pinned release is downloaded
+once to `~/.cache/ecoledirecte-cli/` (SHA-256 checked, no sudo). The command
+waits for the hostname to resolve (up to 2 min) before printing the link, so the
+link works when the user opens it. The password travels over HTTPS through
+Cloudflare's edge to this machine, is used in memory to sign in, and is not
+stored (no Keychain on Linux).
+
+Agent flow, step by step:
+
+1. Run it in the background (it blocks until the user is done):
+   `ecoledirecte link --public --json` (optionally `--timeout SECONDS`, default 600).
+2. Read its first stdout line:
+   `{"status": "waiting", "url": "https://<words>.trycloudflare.com/<token>/", "expires_at": "…Z"}`.
+3. Send the user the `url` verbatim (it carries the secret token path) and say:
+   open it on your phone, sign in with your EcoleDirecte identifiant and
+   password, and tap the answer to the security question if asked. Never ask for
+   the password in the chat.
+4. Wait for the command to exit; its last stdout line and exit code say how it went:
+
+   | exit | last line `status` | meaning / next step |
+   | ---- | ------------------ | ------------------- |
+   | 0 | `connected` (+ `name`) | signed in; tunnel closed; run the user's command |
+   | 1 | `failed` (+ `error`) | sign-in failed for good (e.g. network); tell the user, run again |
+   | 4 | `timeout` | nobody signed in before `--timeout`; offer a new link |
+   | 130 | `cancelled` | stopped (Ctrl-C, SIGTERM, SIGINT, SIGHUP); tunnel closed |
+
+   A wrong password or a rejected answer does not end the command: the page
+   shows the error and asks again until the timeout.
+5. Confirm with `ecoledirecte whoami`, then carry on.
+
+Without `--json` the first line is
+`Open this link on your phone … (valid until …Z):<TAB><url>` and success prints
+`Connected as …`; failures go to stderr with the same exit codes.
+
 **Password storage.** EcoleDirecte has no static bearer token — the session
-token rotates and expires, and re-login always needs the password. So the
-password is kept, but **on macOS it goes into the login Keychain** (via the
-`security` tool), never the config file; a legacy plaintext password from an
-older session is migrated to the Keychain automatically on first use. On
-non-macOS it falls back to the mode-600 config file. `login --no-store-password`
-keeps nothing (re-prompts on expiry); `logout` clears both file and Keychain.
+token rotates and expires, and re-login always needs the password. The password
+is **never written to disk in cleartext**, on any OS:
+
+- **macOS**: it goes into the login Keychain (via the `security` tool) and is
+  synced to the 1Password broker; the config file never holds it. A password
+  left in an older config file moves to the Keychain on first use.
+- **No Keychain (Linux, a cloud VM)**: it is used in memory to sign in and then
+  dropped. Only the session (token, `twofaToken`, trusted device `fa`, accounts,
+  identifiant) is saved, to the file and to the broker. A password left in an
+  older config file is stripped on the next command. When the token expires
+  (520/525) and no password is at hand, the command fails with a message
+  pointing to `link --public`: run the agent flow above.
+- `login --no-store-password` keeps nothing (re-prompts on expiry); `logout`
+  clears both file and Keychain.
 
 Agents should **not** try to bypass or auto-answer the 2FA question — ask the
-user to run `login` once, or run `link` and let them answer on the page.
-Without a terminal, a command that hits the question again fails with a message
-pointing to `link` instead of prompting. After that, all read commands work unattended and
-auto-re-login when the token expires.
-
-Use `--no-store-password` on `login` to avoid saving the password (the user is
-then re-prompted whenever the token expires). `logout` deletes the local file.
+user to run `login` once, or run `link` (`link --public` remotely) and let them
+answer on the page. Without a terminal, a command that hits the question again
+fails with a message pointing to `link` instead of prompting. After that, read
+commands work unattended and, where a Keychain holds the password, re-login on
+their own when the token expires.
 
 `ecoledirecte auth-status [--json]` reports where the credential lives (1Password
 broker or the mode-600 working copy) and whether a sync is pending, without
@@ -112,7 +159,8 @@ ecoledirecte whoami --json
 Shows the account (parent vs élève), the reachable students with their ids, and
 each student's **enabled modules**. Use the module list to know whether `notes`,
 `homework`, `timetable` will return data for a given student. If it errors with
-"Not connected", run `link` (or ask the user to run `login` in a terminal).
+"Not connected" or "session expired", run `link` (`link --public` in a cloud
+session, see the agent flow above) or ask the user to run `login` in a terminal.
 
 ### 2. Read
 
@@ -223,8 +271,9 @@ ecoledirecte send --to A:301 --subject "Absence" --body-file msg.txt --draft
 - **Rotating token**: handled internally; each response's token is reused on the
   next call and persisted, so sequential commands don't re-login. A token the
   server no longer accepts comes back as `520 Token invalide !` or
-  `525`, and both trigger one silent re-login from the stored password plus
-  trusted device, so an unattended read recovers on its own. Note that `whoami`
+  `525`, and both trigger one silent re-login from the Keychain password plus
+  trusted device, so an unattended read on the Mac recovers on its own. Without
+  a Keychain password (a cloud VM) the read fails pointing to `link --public`. Note that `whoami`
   reads the cached config and makes no API call, so it succeeds even when the
   session is dead: to check a session is alive, run a real read (`messages`).
 - **Module names** (from `whoami`): `NOTES`, `CAHIER_DE_TEXTES`, `EDT`
@@ -257,9 +306,14 @@ ecoledirecte send --to A:301 --subject "Absence" --body-file msg.txt --draft
 ```bash
 uv run --script tests/test_ecoledirecte_cli.py
 uv run --script tests/test_auth_contract.py
+uv run --script tests/test_link.py
+uv run --script tests/test_link_public.py
+uv run --script tests/test_no_plaintext_password.py
 ```
 
-80 tests over the network-free layers — body encoding, student resolution,
+Network-free tests: the link page flow, `link --public` (the tokenized server,
+the pinned cloudflared download and a stub tunnel, exit codes), proof that no
+save path writes the password without a Keychain, and the layers below: body encoding, student resolution,
 module gating, HTML/base64 decoding, message composition (HTML body, entity
 escaping, recipients, payload, dry-run guard), password-storage precedence, and
 the CLI help/version surface. The auth dance and the endpoints are verified live

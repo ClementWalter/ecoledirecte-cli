@@ -37,11 +37,26 @@ two-factor security question** ("question secrète") — the CLI prints the choi
 and you pick the number, once. The trusted-device tokens are then saved so it
 isn't asked again.
 
-Where the password is stored:
+Without a terminal, `ecoledirecte link` opens the same sign-in as a local page
+in the browser. On a machine with no browser at all (a cloud VM, a server),
+`ecoledirecte link --public` serves that page through a temporary Cloudflare
+quick tunnel: it prints an `https://….trycloudflare.com/<random token>/` link to
+open on your phone, waits until you have signed in there, then closes the tunnel
+and exits (0 connected, 1 failed, 4 timed out after `--timeout` seconds, default
+600, 130 cancelled). `cloudflared` comes from `$PATH`, or a pinned release is
+downloaded once into `~/.cache/ecoledirecte-cli/` and checked against its
+SHA-256. The local server stays bound to 127.0.0.1 and answers only under the
+random token path.
 
-- **macOS** → the login **Keychain** (never written to disk in cleartext). An
-  older plaintext password is migrated to the Keychain automatically.
-- **Other OSes** → `~/.config/ecoledirecte-cli/config.json`, mode 600.
+Where the password is stored (it is never written to disk in cleartext):
+
+- **macOS** → the login **Keychain**. An older plaintext password left in the
+  config file is moved to the Keychain automatically.
+- **No Keychain (Linux, a cloud VM)** → nowhere. The password is used in memory
+  to sign in; only the session (token, trusted device, accounts) is saved, in
+  the file and in the 1Password broker. When the session expires the CLI asks
+  you to reconnect with `ecoledirecte link --public`. An older plaintext
+  password left in the config file is stripped on the next command.
 - `login --no-store-password` → nothing stored; you re-enter it when the rotating
   token expires.
 
@@ -128,10 +143,14 @@ Run `whoami` to see which modules (`NOTES`, `CAHIER_DE_TEXTES`, `EDT`,
 ```bash
 uv run --script tests/test_ecoledirecte_cli.py
 uv run --script tests/test_auth_contract.py
+uv run --script tests/test_link.py
+uv run --script tests/test_link_public.py
+uv run --script tests/test_no_plaintext_password.py
 ```
 
-80 tests over the network-free layers — body encoding, student resolution,
-module gating, HTML/base64 decoding, message composition (HTML body, entity
+Network-free tests: the sign-in page and its tunnel (stub cloudflared), proof
+that no save path writes the password without a Keychain, and the layers below:
+body encoding, student resolution, module gating, HTML/base64 decoding, message composition (HTML body, entity
 escaping, recipients, payload, dry-run guard), password-storage precedence, and
 the CLI help/version surface. The auth dance and the endpoints are verified live
 via `login` and `--draft`, not mocked.
