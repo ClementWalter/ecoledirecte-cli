@@ -1300,7 +1300,12 @@ def _link_helper(timeout: float) -> None:
     LINK_STATE.unlink(missing_ok=True)
 
 
-# --- Public link: a Cloudflare quick tunnel to the local page ----------------
+# --- Public link: the one-conv relay, else a Cloudflare quick tunnel ---------
+#
+# The relay path (`one-conv live expose`) needs only outbound HTTPS, through HTTPS_PROXY when
+# set. cloudflared needs a direct connection to Cloudflare's tunnel edge on port 7844 (TCP for
+# http2, UDP for quic; no protocol uses 443) and never goes through an HTTP proxy, so behind
+# one, as in a Claude Code cloud VM, it cannot connect and is not tried.
 
 CACHE_DIR = Path.home() / ".cache" / "ecoledirecte-cli"
 # Pinned release and its GitHub-published SHA-256 per asset; macOS ships a tarball.
@@ -1393,6 +1398,9 @@ class QuickTunnel:
     No Cloudflare account is involved; the hostname is random and dies with the process.
     """
 
+    # A fresh trycloudflare hostname takes up to a minute to resolve.
+    waits_for_dns = True
+
     def __init__(self, port: int, binary: str | None = None):
         self.port = port
         self.binary = binary
@@ -1440,6 +1448,123 @@ class QuickTunnel:
             self.proc.wait()
 
 
+# The relay ends an exposure after 15 minutes; the sign-in leaves a minute for startup and login.
+RELAY_EXPOSE_MAX = 900
+RELAY_SIGN_IN_MAX = RELAY_EXPOSE_MAX - 60
+RELAY_START_TIMEOUT = 60
+PROXY_VARS = ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+
+
+def one_conv_binary() -> str | None:
+    """The `one-conv` command, when this machine has it."""
+    import shutil
+
+    return shutil.which("one-conv")
+
+
+def https_proxy_set() -> bool:
+    return any(os.environ.get(name) for name in PROXY_VARS)
+
+
+class RelayTunnel:
+    """The page at https://<relay>/x/<random id>/ through `one-conv live expose`, on the relay this machine joined.
+
+    one-conv long-polls the relay over HTTPS for the browser's requests and forwards them to
+    the local port, so nothing but outbound HTTPS is needed. It deletes the exposure when
+    stopped; the relay drops it anyway after 15 minutes or a minute without a poll.
+    """
+
+    waits_for_dns = False
+
+    def __init__(self, port: int, binary: str):
+        self.port = port
+        self.binary = binary
+        self.proc: subprocess.Popen | None = None
+        self.log: list[str] = []
+
+    def start(self, timeout: float = RELAY_START_TIMEOUT) -> str:
+        """Start `one-conv live expose` and return the public URL it prints, without its trailing slash."""
+        import threading
+
+        found: dict = {}
+        ready = threading.Event()
+        self.proc = subprocess.Popen(
+            [self.binary, "live", "expose", str(self.port), "--timeout", str(RELAY_EXPOSE_MAX), "--json"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+        def first_line(stream) -> None:
+            line = stream.readline()
+            try:
+                found["url"] = json.loads(line)["url"]
+            except (ValueError, KeyError, TypeError):
+                pass
+            ready.set()
+            for _ in stream:  # Nothing more is expected; reading keeps the pipe from filling.
+                pass
+
+        def drain(stream) -> None:
+            for line in stream:
+                logger.debug("one-conv: %s", line.rstrip())
+                self.log = [*self.log[-19:], line.rstrip()]
+
+        threading.Thread(target=first_line, args=(self.proc.stdout,), daemon=True).start()
+        threading.Thread(target=drain, args=(self.proc.stderr,), daemon=True).start()
+        url = found.get("url") if ready.wait(timeout) else None
+        if not isinstance(url, str) or not url.startswith("https://"):
+            if self.proc.poll() is not None:
+                time.sleep(0.2)  # Let the stderr reader catch the last line of a process that just exited.
+            tail = self.log[-1] if self.log else "no output"
+            self.close()
+            raise click.ClickException(f"one-conv live expose did not start ({tail})")
+        return url.rstrip("/")
+
+    def close(self) -> None:
+        """Stop one-conv, which deletes the exposure on the relay."""
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def open_tunnel(port: int):
+    """A started public tunnel onto `port` and its base URL: the relay when one-conv has one, else cloudflared.
+
+    cloudflared is skipped behind an HTTPS proxy, which it cannot pass; the error then says
+    why the relay was not used. A tunnel whose start fails or is interrupted is closed here.
+    """
+    reasons = []
+    binary = one_conv_binary()
+    if binary:
+        tunnel = RelayTunnel(port, binary)
+        try:
+            return tunnel, tunnel.start()
+        except click.ClickException as exc:
+            reasons.append(exc.message)
+            logger.warning("no relay link: %s", exc.message)
+        except BaseException:
+            tunnel.close()
+            raise
+    else:
+        reasons.append("one-conv is not on PATH")
+    if https_proxy_set():
+        raise click.ClickException(
+            f"No public link: {'; '.join(reasons)}. cloudflared cannot be used either: it needs a direct "
+            "connection to Cloudflare on port 7844, which the HTTPS proxy set here does not carry. "
+            "Connect this machine to the one-conv relay (`one-conv live join`), then run `link --public` again."
+        )
+    tunnel = QuickTunnel(port)
+    try:
+        return tunnel, tunnel.start()
+    except BaseException:
+        tunnel.close()
+        raise
+
+
 def wait_reachable(url: str, timeout: float = TUNNEL_DNS_TIMEOUT) -> bool:
     """Poll `url` until it answers 200, since a fresh trycloudflare hostname takes up to a minute to resolve."""
     import urllib.request
@@ -1469,7 +1594,7 @@ def _link_public(timeout: float, as_json: bool) -> None:
     cfg = load_config()
     flow = LinkFlow(os.environ.get("ECOLEDIRECTE_IDENTIFIANT") or cfg.get("identifiant", ""), cfg.get("fa"), timeout)
     server, path = serve_link_page(flow)
-    tunnel = QuickTunnel(server.server_port)
+    tunnel = None
 
     def stop(signum, frame):
         raise KeyboardInterrupt
@@ -1479,9 +1604,13 @@ def _link_public(timeout: float, as_json: bool) -> None:
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     previous = {sig: signal.signal(sig, stop) for sig in signals}
     try:
-        url = tunnel.start() + path
-        if not wait_reachable(url):
+        tunnel, base = open_tunnel(server.server_port)
+        url = base + path
+        if getattr(tunnel, "waits_for_dns", True) and not wait_reachable(url):
             logger.warning("%s does not answer from here yet; it usually does within a minute", url)
+        if isinstance(tunnel, RelayTunnel) and timeout > RELAY_SIGN_IN_MAX:
+            logger.warning("the relay link lasts 15 minutes: the page waits %ss, not %gs", RELAY_SIGN_IN_MAX, timeout)
+            timeout = flow.timeout = RELAY_SIGN_IN_MAX
         flow.restart_clock()
         expires = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=timeout)).strftime("%Y-%m-%dT%H:%M:%SZ")
         _emit(
@@ -1523,7 +1652,8 @@ def _link_public(timeout: float, as_json: bool) -> None:
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        tunnel.close()
+        if tunnel is not None:
+            tunnel.close()
         server.shutdown()
 
 
@@ -1533,7 +1663,7 @@ def _link_public(timeout: float, as_json: bool) -> None:
 @click.option(
     "--public",
     is_flag=True,
-    help="Reach the page from another device (a phone) through a temporary HTTPS tunnel; blocks until done.",
+    help="Reach the page from another device (a phone) through a temporary HTTPS link; blocks until done.",
 )
 @click.option(
     "--timeout",
@@ -1550,11 +1680,14 @@ def link(public: bool, timeout: float | None, as_json: bool, helper: bool) -> No
     stays up for 5 minutes. The password is typed on the page, never passed to
     this command.
 
-    With --public (a machine without a browser, such as a cloud session) the page is
-    served through a Cloudflare quick tunnel: the command prints an
-    https://*.trycloudflare.com link, waits until someone signs in there, then closes
-    the tunnel and exits 0 (connected), 1 (failed), 4 (timed out) or 130 (cancelled).
-    cloudflared comes from PATH, or is downloaded once to ~/.cache/ecoledirecte-cli.
+    With --public (a machine without a browser, such as a cloud session) the page gets
+    a temporary HTTPS link: on the one-conv relay (`one-conv live expose`, outbound
+    HTTPS only, at most 15 minutes) when one-conv is installed and joined to a relay,
+    else a Cloudflare quick tunnel (https://*.trycloudflare.com; cloudflared from PATH
+    or downloaded once to ~/.cache/ecoledirecte-cli), which is not tried behind an
+    HTTPS proxy since it cannot pass one. The command prints the link, waits until
+    someone signs in there, closes it and exits 0 (connected), 1 (failed), 4 (timed
+    out) or 130 (cancelled).
     """
     if public:
         _link_public(timeout or LINK_PUBLIC_TIMEOUT, as_json)
