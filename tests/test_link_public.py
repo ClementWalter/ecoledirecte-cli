@@ -242,6 +242,9 @@ def public(monkeypatch, tmp_path):
     StubTunnel.instances = []
     StubTunnel.on_start = None
     monkeypatch.setattr(ed, "QuickTunnel", StubTunnel)
+    monkeypatch.setattr(ed, "one_conv_binary", lambda: None)
+    for name in ed.PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(ed, "wait_reachable", lambda url: True)
     monkeypatch.setattr(ed, "LINK_GRACE", 0)
     monkeypatch.setattr(ed, "CONFIG_DIR", tmp_path)
@@ -339,6 +342,137 @@ def test_public_link_closes_the_tunnel_once_signed_in(signs_in):
 def test_public_link_saves_no_password(signs_in):
     run_public("--timeout", "5")
     assert "synthetic-secret" not in (signs_in / "config.json").read_text()
+
+
+# ---- the relay link (one-conv live expose) -----------------------------------
+
+RELAY_URL = "https://relay.test/x/" + "A" * 43 + "/"
+
+
+def stub_one_conv(tmp_path: Path, body: str) -> str:
+    """An executable standing in for one-conv, running `body` as Python; its argv goes to argv.json."""
+    script = tmp_path / "one-conv"
+    script.write_text(f"#!{sys.executable}\nimport json, sys, time\n"
+                      f"open({str(tmp_path / 'argv.json')!r}, 'w').write(json.dumps(sys.argv[1:]))\n" + textwrap.dedent(body))
+    script.chmod(0o755)
+    return str(script)
+
+
+EXPOSE_OK = f"""
+print(json.dumps({{"url": "{RELAY_URL}", "expires_at": "2026-01-01T00:15:00Z", "port": 1}}), flush=True)
+time.sleep(60)
+"""
+EXPOSE_FAILS = """
+sys.stderr.write("Error: no relay configured: run `one-conv live join`\\n")
+sys.exit(1)
+"""
+
+
+def test_relay_tunnel_returns_the_exposure_url_without_its_slash(tmp_path):
+    tunnel = ed.RelayTunnel(1, stub_one_conv(tmp_path, EXPOSE_OK))
+    try:
+        assert tunnel.start(timeout=10) == RELAY_URL.rstrip("/")
+    finally:
+        tunnel.close()
+
+
+def test_relay_tunnel_exposes_the_page_port_for_15_minutes_as_json(tmp_path):
+    tunnel = ed.RelayTunnel(4321, stub_one_conv(tmp_path, EXPOSE_OK))
+    tunnel.start(timeout=10)
+    tunnel.close()
+    assert json.loads((tmp_path / "argv.json").read_text()) == ["live", "expose", "4321", "--timeout", "900", "--json"]
+
+
+def test_closing_the_relay_tunnel_stops_one_conv(tmp_path):
+    tunnel = ed.RelayTunnel(1, stub_one_conv(tmp_path, EXPOSE_OK))
+    tunnel.start(timeout=10)
+    tunnel.close()
+    assert tunnel.proc.poll() is not None
+
+
+def test_relay_tunnel_that_fails_says_why(tmp_path):
+    tunnel = ed.RelayTunnel(1, stub_one_conv(tmp_path, EXPOSE_FAILS))
+    with pytest.raises(click.ClickException, match="no relay configured"):
+        tunnel.start(timeout=10)
+
+
+@pytest.fixture
+def no_proxy(monkeypatch):
+    for name in ed.PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
+    StubTunnel.instances = []
+    StubTunnel.on_start = None
+    monkeypatch.setattr(ed, "QuickTunnel", StubTunnel)
+
+
+@pytest.fixture
+def behind_proxy(no_proxy, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
+
+
+def test_open_tunnel_prefers_the_relay(no_proxy, monkeypatch, tmp_path):
+    monkeypatch.setattr(ed, "one_conv_binary", lambda: stub_one_conv(tmp_path, EXPOSE_OK))
+    tunnel, base = ed.open_tunnel(1)
+    tunnel.close()
+    assert base == RELAY_URL.rstrip("/")
+
+
+def test_open_tunnel_falls_back_to_cloudflared_without_a_proxy(no_proxy, monkeypatch, tmp_path):
+    monkeypatch.setattr(ed, "one_conv_binary", lambda: stub_one_conv(tmp_path, EXPOSE_FAILS))
+    assert ed.open_tunnel(1)[1] == STUB_URL
+
+
+def test_open_tunnel_uses_cloudflared_without_one_conv(no_proxy, monkeypatch):
+    monkeypatch.setattr(ed, "one_conv_binary", lambda: None)
+    assert ed.open_tunnel(1)[1] == STUB_URL
+
+
+def test_open_tunnel_behind_a_proxy_names_port_7844(behind_proxy, monkeypatch):
+    monkeypatch.setattr(ed, "one_conv_binary", lambda: None)
+    with pytest.raises(click.ClickException, match="port 7844"):
+        ed.open_tunnel(1)
+
+
+def test_open_tunnel_behind_a_proxy_never_starts_cloudflared(behind_proxy, monkeypatch, tmp_path):
+    monkeypatch.setattr(ed, "one_conv_binary", lambda: stub_one_conv(tmp_path, EXPOSE_FAILS))
+    with pytest.raises(click.ClickException):
+        ed.open_tunnel(1)
+    assert StubTunnel.instances == []
+
+
+def test_open_tunnel_behind_a_proxy_uses_the_relay(behind_proxy, monkeypatch, tmp_path):
+    monkeypatch.setattr(ed, "one_conv_binary", lambda: stub_one_conv(tmp_path, EXPOSE_OK))
+    tunnel, base = ed.open_tunnel(1)
+    tunnel.close()
+    assert base == RELAY_URL.rstrip("/")
+
+
+@pytest.fixture
+def public_relay(public, monkeypatch, tmp_path):
+    """`link --public` whose one-conv is the EXPOSE_OK stub."""
+    monkeypatch.setattr(ed, "one_conv_binary", lambda: stub_one_conv(tmp_path, EXPOSE_OK))
+    return public
+
+
+def test_public_link_on_the_relay_keeps_the_page_token_in_the_url(public_relay):
+    first = lines(run_public("--timeout", "0.2"))[0]
+    assert first["url"].startswith(RELAY_URL) and first["url"].endswith("/") and len(first["url"]) > len(RELAY_URL) + 10
+
+
+def test_public_link_on_the_relay_times_out_with_exit_4(public_relay):
+    assert run_public("--timeout", "0.2").exit_code == 4
+
+
+def test_public_link_on_the_relay_caps_the_wait_below_the_exposure_lifetime(public_relay, monkeypatch):
+    seen = {}
+
+    def run(flow, login=None):
+        seen["timeout"] = flow.timeout
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ed.LinkFlow, "run", run)
+    run_public("--timeout", "3600")
+    assert seen["timeout"] == ed.RELAY_SIGN_IN_MAX
 
 
 if __name__ == "__main__":

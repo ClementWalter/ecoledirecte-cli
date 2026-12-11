@@ -39,14 +39,19 @@ isn't asked again.
 
 Without a terminal, `ecoledirecte link` opens the same sign-in as a local page
 in the browser. On a machine with no browser at all (a cloud VM, a server),
-`ecoledirecte link --public` serves that page through a temporary Cloudflare
-quick tunnel: it prints an `https://….trycloudflare.com/<random token>/` link to
-open on your phone, waits until you have signed in there, then closes the tunnel
-and exits (0 connected, 1 failed, 4 timed out after `--timeout` seconds, default
-600, 130 cancelled). `cloudflared` comes from `$PATH`, or a pinned release is
-downloaded once into `~/.cache/ecoledirecte-cli/` and checked against its
-SHA-256. The local server stays bound to 127.0.0.1 and answers only under the
-random token path.
+`ecoledirecte link --public` serves that page at a temporary HTTPS link: it
+prints the link to open on your phone, waits until you have signed in there, then
+closes it and exits (0 connected, 1 failed, 4 timed out after `--timeout` seconds,
+default 600, 130 cancelled). The link goes through the
+[one-conv](https://github.com/ClementWalter/one-conv-cli) relay when `one-conv` is
+installed and joined to one (`one-conv live expose`: outbound HTTPS only, through
+`HTTPS_PROXY` when set, at most 15 minutes), else through a Cloudflare quick
+tunnel (`https://….trycloudflare.com/<random token>/`). `cloudflared` comes from
+`$PATH`, or a pinned release is downloaded once into `~/.cache/ecoledirecte-cli/`
+and checked against its SHA-256; it needs a direct connection to Cloudflare on
+port 7844, so it is not tried behind an HTTPS proxy. The local server stays bound
+to 127.0.0.1 and answers only under the random token path, which every link
+carries.
 
 Where the password is stored (it is never written to disk in cleartext):
 
@@ -148,7 +153,7 @@ uv run --script tests/test_link_public.py
 uv run --script tests/test_no_plaintext_password.py
 ```
 
-Network-free tests: the sign-in page and its tunnel (stub cloudflared), proof
+Network-free tests: the sign-in page and its public link (stub one-conv, stub cloudflared), proof
 that no save path writes the password without a Keychain, and the layers below:
 body encoding, student resolution, module gating, HTML/base64 decoding, message composition (HTML body, entity
 escaping, recipients, payload, dry-run guard), password-storage precedence, and

@@ -73,22 +73,36 @@ token.
 
 ### Reconnecting from a cloud session (`link --public`)
 
-The same page, reached through a Cloudflare quick tunnel (no account, a random
-`*.trycloudflare.com` hostname that dies with the command). The server stays
-bound to 127.0.0.1 and answers only under the random token path (anything else
-is a 404). `cloudflared` comes from `$PATH`, else a pinned release is downloaded
-once to `~/.cache/ecoledirecte-cli/` (SHA-256 checked, no sudo). The command
-waits for the hostname to resolve (up to 2 min) before printing the link, so the
-link works when the user opens it. The password travels over HTTPS through
-Cloudflare's edge to this machine, is used in memory to sign in, and is not
-stored (no Keychain on Linux).
+The same page, reached through a temporary HTTPS link. The server stays bound to
+127.0.0.1 and answers only under the random token path (anything else is a 404),
+and that path stays in the link whichever way it is served:
+
+- **The one-conv relay, tried first.** When `one-conv` is on `$PATH` and joined
+  to a relay (a Claude Code cloud session's bridge is), the command runs `one-conv
+  live expose PORT` and the link is `https://<relay>/x/<random id>/<token>/`. It
+  needs only outbound HTTPS (through `HTTPS_PROXY` when set), the relay holds
+  request bodies in memory only, and the link lasts at most 15 minutes, so the
+  page waits at most 840 s whatever `--timeout` says.
+- **A Cloudflare quick tunnel otherwise** (no account, a random
+  `*.trycloudflare.com` hostname that dies with the command). `cloudflared` comes
+  from `$PATH`, else a pinned release is downloaded once to
+  `~/.cache/ecoledirecte-cli/` (SHA-256 checked, no sudo), and the command waits
+  for the hostname to resolve (up to 2 min) before printing the link. It needs a
+  direct connection to Cloudflare on port 7844, so it is never tried when an
+  HTTPS proxy is set: there the command fails with exit 1 and says why the relay
+  was not available (fix: `one-conv live join`).
+
+The password travels over HTTPS to this machine, is used in memory to sign in,
+and is not stored (no Keychain on Linux).
 
 Agent flow, step by step:
 
 1. Run it in the background (it blocks until the user is done):
    `ecoledirecte link --public --json` (optionally `--timeout SECONDS`, default 600).
 2. Read its first stdout line:
-   `{"status": "waiting", "url": "https://<words>.trycloudflare.com/<token>/", "expires_at": "…Z"}`.
+   `{"status": "waiting", "url": "https://<relay>/x/<id>/<token>/", "expires_at": "…Z"}`
+   (or `https://<words>.trycloudflare.com/<token>/`). If the command exits 1
+   before printing it, no link could be opened: its error says why.
 3. Send the user the `url` verbatim (it carries the secret token path) and say:
    open it on your phone, sign in with your EcoleDirecte identifiant and
    password, and tap the answer to the security question if asked. Never ask for
@@ -97,10 +111,10 @@ Agent flow, step by step:
 
    | exit | last line `status` | meaning / next step |
    | ---- | ------------------ | ------------------- |
-   | 0 | `connected` (+ `name`) | signed in; tunnel closed; run the user's command |
+   | 0 | `connected` (+ `name`) | signed in; link closed; run the user's command |
    | 1 | `failed` (+ `error`) | sign-in failed for good (e.g. network); tell the user, run again |
    | 4 | `timeout` | nobody signed in before `--timeout`; offer a new link |
-   | 130 | `cancelled` | stopped (Ctrl-C, SIGTERM, SIGINT, SIGHUP); tunnel closed |
+   | 130 | `cancelled` | stopped (Ctrl-C, SIGTERM, SIGINT, SIGHUP); link closed |
 
    A wrong password or a rejected answer does not end the command: the page
    shows the error and asks again until the timeout.
@@ -312,7 +326,8 @@ uv run --script tests/test_no_plaintext_password.py
 ```
 
 Network-free tests: the link page flow, `link --public` (the tokenized server,
-the pinned cloudflared download and a stub tunnel, exit codes), proof that no
+the relay link through a stub one-conv, the pinned cloudflared download and a
+stub tunnel, the proxy rule, exit codes), proof that no
 save path writes the password without a Keychain, and the layers below: body encoding, student resolution,
 module gating, HTML/base64 decoding, message composition (HTML body, entity
 escaping, recipients, payload, dry-run guard), password-storage precedence, and
